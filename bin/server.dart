@@ -8,7 +8,6 @@ import 'package:shelf_router/shelf_router.dart';
 
 import '../lib/auth_service.dart';
 import '../lib/chat_repository.dart';
-import '../lib/garden_repository.dart';
 import '../lib/journal_service.dart';
 import '../lib/session_service.dart';
 import '../lib/supabase_client.dart';
@@ -25,7 +24,6 @@ late final AuthService _auth;
 late final UserRepository _userRepo;
 late final ChatRepository _chatRepo;
 late final SessionService _sessionService;
-late final GardenRepository _gardenRepo;
 
 // ---------------------------------------------------------------------------
 // Bootstrap
@@ -57,10 +55,9 @@ Future<void> main() async {
     supabaseUrl: supabaseUrl,
     serviceRoleKey: supabaseKey,
   );
-  _userRepo    = UserRepository();
-  _chatRepo    = ChatRepository();
+  _userRepo = UserRepository();
+  _chatRepo = ChatRepository();
   final journalService = JournalService(apiKey: groqKey);
-  _gardenRepo  = GardenRepository(userRepo: _userRepo);
   _sessionService = SessionService(
     chatRepo: _chatRepo,
     journalService: journalService,
@@ -75,18 +72,12 @@ Future<void> main() async {
 
   final router = Router();
 
-  // ── GET /health ─────────────────────────────────────── no auth ──────────
+  // ── GET /health ───────────────────────────────────── no auth ──────────────
   router.get('/health', (_) => _ok({'status': 'ok', 'companion': 'Pip 🐧'}));
 
-  // ── GET /catalog ─────────────────────────────────────── no auth ─────────
-  router.get('/catalog', (_) async {
-    final items = await _gardenRepo.getCatalog();
-    return _ok({'catalog': items});
-  });
-
-  // ── POST /user/onboard ─────────────────────────── Phase 1 ───────────────
-  // Headers: Authorization: Bearer <supabase_jwt>
-  // Body:    { "traits": { "mood": "anxious", "style": "reflective" } }
+  // ── POST /user/onboard ────────────────────────────────────────────────────
+  // Body: { "traits": { "mood": "anxious", "style": "reflective" } }
+  // Stores user row + traits in DB. Safe to call multiple times (upsert).
   router.post('/user/onboard', _guard((req, uid) async {
     final body = await _body(req);
     final traits =
@@ -103,22 +94,26 @@ Future<void> main() async {
     }
   }));
 
-  // ── GET /sessions/today ────────────────────────── Phase 2A ──────────────
+  // ── GET /sessions/today ───────────────────────────────────────────────────
+  // Cleans up any abandoned sessions from previous days (auto-journals them),
+  // then returns today's sessions list.
   router.get('/sessions/today', _guard((req, uid) async {
     final cleaned = await _sessionService.cleanupAbandonedSessions(uid);
     final sessions = await _chatRepo.getTodaySessions(uid);
     return _ok({'sessions': sessions, 'abandoned_cleaned': cleaned});
   }));
 
-  // ── POST /session/start ────────────────────────── Phase 2A ──────────────
+  // ── POST /session/start ───────────────────────────────────────────────────
+  // Creates a new chat_session row in DB. Awards +50 seeds on first session today.
   // Returns: { "session_id": "...", "seeds_gained": 0|50 }
   router.post('/session/start', _guard((req, uid) async {
     final result = await _sessionService.startSession(uid);
     return _ok(result);
   }));
 
-  // ── GET /chat/history ──────────────────────────── Phase 2A (resume) ─────
+  // ── GET /chat/history ─────────────────────────────────────────────────────
   // Query: ?session_id=<uuid>
+  // Returns all messages for a session (for resuming conversations).
   router.get('/chat/history', _guard((req, uid) async {
     final sessionId =
         req.url.queryParameters['session_id']?.trim() ?? '';
@@ -129,8 +124,10 @@ Future<void> main() async {
     return _ok({'messages': messages});
   }));
 
-  // ── POST /chat ─────────────────────────────────── Phase 2B ──────────────
+  // ── POST /chat ────────────────────────────────────────────────────────────
   // Body: { "session_id": "...", "message": "..." }
+  // Saves user message → gets Pip's reply → saves reply → returns reply.
+  // Both messages are persisted to chat_messages in DB.
   router.post('/chat', _guard((req, uid) async {
     final body      = await _body(req);
     final sessionId = (body?['session_id'] as String?)?.trim() ?? '';
@@ -164,8 +161,11 @@ Future<void> main() async {
     }
   }));
 
-  // ── POST /session/end ──────────────────────────── Phase 2C ──────────────
+  // ── POST /session/end ─────────────────────────────────────────────────────
   // Body: { "session_id": "..." }
+  // Runs Groq mood analysis on the full conversation, saves a journal_entry
+  // row to DB (summary_text, initial_mood, final_mood), then deletes raw chat.
+  // Returns: { "summary_text", "initial_mood", "final_mood", "mood_improved", "seeds_gained" }
   router.post('/session/end', _guard((req, uid) async {
     final body      = await _body(req);
     final sessionId = (body?['session_id'] as String?)?.trim() ?? '';
@@ -179,40 +179,6 @@ Future<void> main() async {
       stderr.writeln('[ERROR] /session/end → $e');
       return _err('Failed to end session: $e', 500);
     }
-  }));
-
-  // ── POST /garden/buy ───────────────────────────── Phase 3 ───────────────
-  // Body: { "flower_id": "<uuid>", "pos_x": 0.0, "pos_y": 0.0 }
-  router.post('/garden/buy', _guard((req, uid) async {
-    final body     = await _body(req);
-    final flowerId = (body?['flower_id'] as String?)?.trim() ?? '';
-    final posX     = (body?['pos_x'] as num?)?.toDouble() ?? 0.0;
-    final posY     = (body?['pos_y'] as num?)?.toDouble() ?? 0.0;
-
-    if (flowerId.isEmpty) {
-      return _err('"flower_id" is required.', 400);
-    }
-    try {
-      final cost = await _gardenRepo.buyItem(uid, flowerId,
-          posX: posX, posY: posY);
-      return _ok({'flower_id': flowerId, 'seeds_spent': cost});
-    } on GardenException catch (e) {
-      return _err(e.message, 400);
-    } catch (e) {
-      stderr.writeln('[ERROR] /garden/buy → $e');
-      return _err('Purchase failed: $e', 500);
-    }
-  }));
-
-  // ── GET /garden ────────────────────────────────── Phase 3 ───────────────
-  router.get('/garden', _guard((req, uid) async {
-    final items = await _gardenRepo.getUserGarden(uid);
-    final user  = await _userRepo.getUser(uid);
-    return _ok({
-      'items':  items,
-      'seeds':  user?['seeds']  ?? 0,
-      'streak': user?['streak'] ?? 0,
-    });
   }));
 
   // ── 404 ───────────────────────────────────────────────────────────────────
@@ -233,19 +199,16 @@ Future<void> main() async {
   stdout.writeln('\n[Server] 🐧 Pip is live on http://0.0.0.0:${server.port}');
   stdout.writeln('──────────────────────────────────────────');
   stdout.writeln('  GET  /health           no auth');
-  stdout.writeln('  GET  /catalog          no auth');
-  stdout.writeln('  POST /user/onboard     Phase 1');
-  stdout.writeln('  GET  /sessions/today   Phase 2A');
-  stdout.writeln('  POST /session/start    Phase 2A');
-  stdout.writeln('  GET  /chat/history     Phase 2A');
-  stdout.writeln('  POST /chat             Phase 2B');
-  stdout.writeln('  POST /session/end      Phase 2C');
-  stdout.writeln('  POST /garden/buy       Phase 3');
-  stdout.writeln('  GET  /garden           Phase 3');
-  stdout.writeln('  All routes (except health/catalog) require:');
+  stdout.writeln('  POST /user/onboard     → DB: users + user_traits');
+  stdout.writeln('  GET  /sessions/today   → DB: chat_sessions');
+  stdout.writeln('  POST /session/start    → DB: chat_sessions');
+  stdout.writeln('  GET  /chat/history     → DB: chat_messages');
+  stdout.writeln('  POST /chat             → DB: chat_messages (user + Pip)');
+  stdout.writeln('  POST /session/end      → DB: journal_entries (mood + summary)');
+  stdout.writeln('  All routes (except /health) require:');
   stdout.writeln('  Authorization: Bearer <supabase_access_token>');
   stdout.writeln('──────────────────────────────────────────');
-  stdout.writeln('[Config] 🤖 Chat    → OpenRouter  (llama-3.3-70b-instruct:free)');
+  stdout.writeln('[Config] 🤖 Chat    → OpenRouter  (Gemma 4 31B + fallbacks)');
   stdout.writeln('[Config] 📓 Journal → Groq        (llama-3.3-70b-versatile)');
 }
 
@@ -255,8 +218,6 @@ Future<void> main() async {
 
 typedef _Handler = Future<Response> Function(Request req, String uid);
 
-/// Reads `Authorization: Bearer <token>`, verifies the Supabase JWT,
-/// and passes the user UUID to the inner handler.
 Handler _guard(_Handler inner) {
   return (Request req) async {
     final header = req.headers['authorization'] ?? '';
