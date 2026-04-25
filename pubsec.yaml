@@ -1,0 +1,16 @@
+name: mood_tracker_backend
+description: Dart backend server — the AI brain for the Mood Tracker "Penguin" companion.
+version: 1.0.0
+publish_to: none
+
+environment:
+  sdk: ">=3.0.0 <4.0.0"
+
+dependencies:
+  shelf: ^1.4.1
+  shelf_router: ^1.1.4
+  http: ^1.2.0
+  dotenv: ^4.2.0
+
+dev_dependencies:
+  lints: ^3.0.0

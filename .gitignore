@@ -1,0 +1,8 @@
+# Secret — never commit your API key!
+.env
+
+# Dart / pub build artefacts
+.dart_tool/
+.packages
+build/
+pubspec.lock
